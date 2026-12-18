@@ -1,0 +1,62 @@
+name: Check for upstream release
+
+on:
+  schedule:
+    - cron: "23 6 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: upstream-update
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      BASE: ${{ github.event.repository.default_branch }}
+      UPSTREAM: Tasshack/dreame-vacuum
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+
+      - name: Open a pull request for a new release
+        run: |
+          set -euo pipefail
+          tag=$(gh api "repos/$UPSTREAM/releases/latest" --jq .tag_name)
+          if ! [[ $tag =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Unexpected release tag"
+            exit 1
+          fi
+          current=$(jq -r .version custom_components/dreame_vacuum/manifest.json)
+          newest=$(printf '%s\n%s\n' "$current" "$tag" | sort -V | tail -n 1)
+          if [ "$tag" = "$current" ] || [ "$newest" != "$tag" ]; then
+            echo "Already on $current"
+            exit 0
+          fi
+          branch="upstream-$tag"
+          if [ "$(gh pr list --head "$branch" --state all --json number --jq length)" != 0 ]; then
+            echo "A pull request for $tag already exists"
+            exit 0
+          fi
+
+          git fetch --quiet --depth=1 "https://github.com/$UPSTREAM.git" "refs/tags/$tag"
+          git switch --quiet -c "$branch"
+          # Take the upstream files but keep this fork's .github folder
+          git rm -rq -- . ':!.github'
+          git checkout FETCH_HEAD -- . ':!.github'
+          python3 -I .github/fork/strip_card.py
+          git add -A
+          python3 -I .github/fork/review_report.py > "$RUNNER_TEMP/body.md"
+          echo "Upstream release: https://github.com/$UPSTREAM/releases/tag/$tag" >> "$RUNNER_TEMP/body.md"
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit --quiet -m "Update to upstream $tag without the card"
+          git push --quiet --force origin "$branch"
+          gh pr create --base "$BASE" --head "$branch" --title "Update to upstream $tag" --body-file "$RUNNER_TEMP/body.md"
